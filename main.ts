@@ -37,50 +37,58 @@
 
 import { runBars, type BarsState, type Batch, type BuyInput, type SellInput } from './vendor/makefun-bars.ts';
 
-/** Slippage cap on every order, measured from the close the order was decided on. */
-const MAX_SLIPPAGE_BPS = 75;
+// --------------------------------------------------------------------- CONFIG
+// Every tuning constant of the strategy, gathered in one place so the graded
+// parameter set can be read — and retuned — at a glance. These are the values
+// graded locally on the kit's dev window (see the tuning note above); the code
+// below reads them only through this object.
 
-/** EMA spans in bars: the trend gate is fast above slow. */
-const EMA_FAST = 15;
-const EMA_SLOW = 90;
-/** The slow EMA must also be rising against its value this many bars ago. */
-const RISE_LOOKBACK = 24;
-/** No entries until this many bars of the symbol have been seen (a full slow span). */
-const ENTRY_WARMUP_BARS = 90;
+const CONFIG = {
+  /** Slippage cap on every order, measured from the close the order was decided on. */
+  MAX_SLIPPAGE_BPS: 75,
 
-/** Momentum lookback in bars for the entry gate. */
-const MOM_LOOKBACK = 15;
+  /** EMA spans in bars: the trend gate is fast above slow. */
+  EMA_FAST: 15,
+  EMA_SLOW: 90,
+  /** The slow EMA must also be rising against its value this many bars ago. */
+  RISE_LOOKBACK: 24,
+  /** No entries until this many bars of the symbol have been seen (a full slow span). */
+  ENTRY_WARMUP_BARS: 90,
 
-/** Realised-volatility window: mean absolute 1-bar return over this many bars. */
-const VOL_WINDOW = 20;
-/** The market is "alive" when that mean move is at least this many bps per bar. */
-const VOL_FLOOR_BPS = 2.2;
+  /** Momentum lookback in bars for the entry gate. */
+  MOM_LOOKBACK: 15,
 
-/** Entry momentum threshold: strict value, floor under pacing pressure, per-fill-deficit step. */
-const MOM_STRICT_BPS = 34;
-const MOM_FLOOR_BPS = 13;
-const MOM_RELAX_PER_DEFICIT = 3.5;
-/** A fill deficit smaller than this does not relax anything yet. */
-const PACE_SLACK_FILLS = 1.5;
-/** Target activity: one filled order per this many tradable bars (20 fills / 240 bars). */
-const PACE_BARS_PER_FILL = 12;
+  /** Realised-volatility window: mean absolute 1-bar return over this many bars. */
+  VOL_WINDOW: 20,
+  /** The market is "alive" when that mean move is at least this many bps per bar. */
+  VOL_FLOOR_BPS: 2.2,
 
-/** Exit levels, in bps of the position's value against its entry fill price. */
-const TAKE_PROFIT_BPS = 250;
-const STOP_LOSS_BPS = 60;
-/** No position is held longer than this many bars after its entry fill. */
-const MAX_HOLD_BARS = 300;
-/** Bars to wait after an exit fill before the next entry may fire. */
-const REENTRY_COOLDOWN = 10;
+  /** Entry momentum threshold: strict value, floor under pacing pressure, per-fill-deficit step. */
+  MOM_STRICT_BPS: 34,
+  MOM_FLOOR_BPS: 13,
+  MOM_RELAX_PER_DEFICIT: 3.5,
+  /** A fill deficit smaller than this does not relax anything yet. */
+  PACE_SLACK_FILLS: 1.5,
+  /** Target activity: one filled order per this many tradable bars (20 fills / 240 bars). */
+  PACE_BARS_PER_FILL: 12,
 
-/** Share of current equity spent on each entry. */
-const SIZE_FRACTION = 0.62;
+  /** Exit levels, in bps of the position's value against its entry fill price. */
+  TAKE_PROFIT_BPS: 250,
+  STOP_LOSS_BPS: 60,
+  /** No position is held longer than this many bars after its entry fill. */
+  MAX_HOLD_BARS: 300,
+  /** Bars to wait after an exit fill before the next entry may fire. */
+  REENTRY_COOLDOWN: 10,
+
+  /** Share of current equity spent on each entry. */
+  SIZE_FRACTION: 0.62,
+} as const;
 
 // ---------------------------------------------------------------- indicators
 
 /** Running closes of the traded symbol, oldest first, capped at the longest window needed. */
 const closes: number[] = [];
-const KEEP = Math.max(EMA_SLOW, MOM_LOOKBACK, VOL_WINDOW) + 8;
+const KEEP = Math.max(CONFIG.EMA_SLOW, CONFIG.MOM_LOOKBACK, CONFIG.VOL_WINDOW) + 8;
 
 let emaFast: number | null = null;
 let emaSlow: number | null = null;
@@ -109,16 +117,16 @@ function momentumBps(lookback: number): number | null {
   return (now / then - 1) * 10_000;
 }
 
-/** Mean absolute 1-bar return in bps over the last VOL_WINDOW bars, or null when short of data. */
+/** Mean absolute 1-bar return in bps over the last CONFIG.VOL_WINDOW bars, or null when short of data. */
 function realisedVolBps(): number | null {
-  if (closes.length <= VOL_WINDOW) return null;
+  if (closes.length <= CONFIG.VOL_WINDOW) return null;
   let sum = 0;
-  for (let i = closes.length - VOL_WINDOW; i < closes.length; i++) {
+  for (let i = closes.length - CONFIG.VOL_WINDOW; i < closes.length; i++) {
     const prev = closes[i - 1]!;
     if (prev <= 0) return null;
     sum += Math.abs(closes[i]! / prev - 1);
   }
-  return (sum / VOL_WINDOW) * 10_000;
+  return (sum / CONFIG.VOL_WINDOW) * 10_000;
 }
 
 // ---------------------------------------------------------------- run state
@@ -145,11 +153,11 @@ function nextId(tag: string): string {
 
 /** The momentum threshold in force now: strict, relaxed by any fill deficit. */
 function momentumThresholdBps(): number {
-  const expected = tradableBars / PACE_BARS_PER_FILL;
-  const deficit = expected - filledOrders - PACE_SLACK_FILLS;
-  if (deficit <= 0) return MOM_STRICT_BPS;
-  const relaxed = MOM_STRICT_BPS - deficit * MOM_RELAX_PER_DEFICIT;
-  return relaxed < MOM_FLOOR_BPS ? MOM_FLOOR_BPS : relaxed;
+  const expected = tradableBars / CONFIG.PACE_BARS_PER_FILL;
+  const deficit = expected - filledOrders - CONFIG.PACE_SLACK_FILLS;
+  if (deficit <= 0) return CONFIG.MOM_STRICT_BPS;
+  const relaxed = CONFIG.MOM_STRICT_BPS - deficit * CONFIG.MOM_RELAX_PER_DEFICIT;
+  return relaxed < CONFIG.MOM_FLOOR_BPS ? CONFIG.MOM_FLOOR_BPS : relaxed;
 }
 
 /** Fold this batch's fills into the run state before deciding anything. */
@@ -189,10 +197,10 @@ function onBatch(state: BarsState, batch: Batch): (BuyInput | SellInput)[] {
     closes.push(closeFloat);
     if (closes.length > KEEP) closes.shift();
     barsSeen += 1;
-    emaFast = emaStep(emaFast, EMA_FAST, closeFloat, meanOf(closes));
-    emaSlow = emaStep(emaSlow, EMA_SLOW, closeFloat, meanOf(closes));
+    emaFast = emaStep(emaFast, CONFIG.EMA_FAST, closeFloat, meanOf(closes));
+    emaSlow = emaStep(emaSlow, CONFIG.EMA_SLOW, closeFloat, meanOf(closes));
     emaSlowTrail.push(emaSlow);
-    if (emaSlowTrail.length > RISE_LOOKBACK + 1) emaSlowTrail.shift();
+    if (emaSlowTrail.length > CONFIG.RISE_LOOKBACK + 1) emaSlowTrail.shift();
   }
   if (state.warmingUp) return [];
   tradableBars += 1;
@@ -212,30 +220,30 @@ function onBatch(state: BarsState, batch: Batch): (BuyInput | SellInput)[] {
     if (entryPriceRaw !== null) {
       const nowRaw = BigInt(state.latest.get(SYMBOL)!.c);
       const pnlBps = Number(nowRaw - entryPriceRaw) / Number(entryPriceRaw) * 10_000;
-      if (pnlBps >= TAKE_PROFIT_BPS) exit = true;
-      else if (pnlBps <= -STOP_LOSS_BPS) exit = true;
-      else if (tradableBars - entryFillBar >= MAX_HOLD_BARS) exit = true;
+      if (pnlBps >= CONFIG.TAKE_PROFIT_BPS) exit = true;
+      else if (pnlBps <= -CONFIG.STOP_LOSS_BPS) exit = true;
+      else if (tradableBars - entryFillBar >= CONFIG.MAX_HOLD_BARS) exit = true;
     }
     if (!exit && emaFast < emaSlow) exit = true; // the momentum fade: trend rolled over
     if (!exit) return [];
     const id = nextId('x');
     pending.add(id);
-    return [{ side: 'sell', client_id: id, symbol: SYMBOL, qty: held.qty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    return [{ side: 'sell', client_id: id, symbol: SYMBOL, qty: held.qty, max_slippage_bps: CONFIG.MAX_SLIPPAGE_BPS }];
   }
 
   // ---- entries: all four gates, plus the warm-up and the re-entry cooldown.
-  if (barsSeen < ENTRY_WARMUP_BARS) return [];
-  if (lastExitBar >= 0 && tradableBars - lastExitBar < REENTRY_COOLDOWN) return [];
+  if (barsSeen < CONFIG.ENTRY_WARMUP_BARS) return [];
+  if (lastExitBar >= 0 && tradableBars - lastExitBar < CONFIG.REENTRY_COOLDOWN) return [];
   if (emaFast <= emaSlow) return [];
-  if (emaSlowTrail.length <= RISE_LOOKBACK) return [];
+  if (emaSlowTrail.length <= CONFIG.RISE_LOOKBACK) return [];
   if (emaSlow <= emaSlowTrail[0]!) return []; // slow trend not rising: no legs under it
-  const mom = momentumBps(MOM_LOOKBACK);
+  const mom = momentumBps(CONFIG.MOM_LOOKBACK);
   if (mom === null || mom < momentumThresholdBps()) return [];
   const vol = realisedVolBps();
-  if (vol === null || vol < VOL_FLOOR_BPS) return [];
+  if (vol === null || vol < CONFIG.VOL_FLOOR_BPS) return [];
 
   const equity = state.equity;
-  let notional = (equity * BigInt(Math.round(SIZE_FRACTION * 10_000))) / 10_000n;
+  let notional = (equity * BigInt(Math.round(CONFIG.SIZE_FRACTION * 10_000))) / 10_000n;
   const room = state.weightRoom(SYMBOL);
   if (notional > room) notional = room;
   if (notional > state.cash) notional = state.cash;
@@ -243,7 +251,7 @@ function onBatch(state: BarsState, batch: Batch): (BuyInput | SellInput)[] {
 
   const id = nextId('b');
   pending.add(id);
-  return [{ side: 'buy', client_id: id, symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+  return [{ side: 'buy', client_id: id, symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: CONFIG.MAX_SLIPPAGE_BPS }];
 }
 
 await runBars({ onBatch });
